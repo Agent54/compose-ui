@@ -1,10 +1,21 @@
 export type OutputMessage = {
+	buildId?: string;
 	project?: string;
 	stream?: string;
 	source?: string;
 	message: string;
 	time?: string;
 };
+
+export class StreamHttpError extends Error {
+	status: number;
+
+	constructor(message: string, status: number) {
+		super(message);
+		this.name = 'StreamHttpError';
+		this.status = status;
+	}
+}
 
 export function parseOutputMessage(data: string): OutputMessage {
 	try {
@@ -31,31 +42,22 @@ export function buildCompletion(message: OutputMessage) {
 	return undefined;
 }
 
-// Build streams replay their full backlog, then close after the terminal status.
-// Each attempt is a fresh snapshot; never concatenate replayed output on retries.
-export async function readBuildOutput(
-	url: string,
-	signal: AbortSignal,
-	onMessage: (message: OutputMessage, index: number) => void
+async function readSseResponse(
+	response: Response,
+	onMessage: (message: OutputMessage) => void
 ) {
-	const response = await fetch(url, { signal, headers: { accept: 'text/event-stream' } });
-	if (!response.ok) {
-		throw new Error(`Loading build output failed (${response.status}): ${await response.text()}`);
-	}
 	if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
 		throw new Error('The server did not return a build output stream.');
 	}
 	const reader = response.body.getReader();
 	const decoder = new TextDecoder();
-	const messages: OutputMessage[] = [];
 	let buffer = '';
 	let data: string[] = [];
 	const dispatch = () => {
 		if (!data.length) return;
 		const message = parseOutputMessage(data.join('\n'));
 		data = [];
-		messages.push(message);
-		onMessage(message, messages.length - 1);
+		onMessage(message);
 	};
 	const line = (value: string) => {
 		if (!value) dispatch();
@@ -74,12 +76,52 @@ export async function readBuildOutput(
 		}
 		if (buffer) line(buffer.replace(/\r$/, ''));
 		dispatch();
-		if (!messages.some((message) => buildCompletion(message))) {
-			throw new Error('Build output disconnected before completion. Retrying…');
-		}
-		return messages;
 	} finally {
 		await reader.cancel().catch(() => {});
 		reader.releaseLock();
+	}
+}
+
+// Build streams replay their full backlog, then close after the terminal status.
+// Each attempt is a fresh snapshot; never concatenate replayed output on retries.
+export async function readBuildOutput(
+	url: string,
+	signal: AbortSignal,
+	onMessage: (message: OutputMessage, index: number) => void
+) {
+	const response = await fetch(url, { signal, headers: { accept: 'text/event-stream' } });
+	if (!response.ok) {
+		throw new StreamHttpError(
+			`Loading build output failed (${response.status}): ${await response.text()}`,
+			response.status
+		);
+	}
+	const messages: OutputMessage[] = [];
+	await readSseResponse(response, (message) => {
+		messages.push(message);
+		onMessage(message, messages.length - 1);
+	});
+	if (!messages.some((message) => buildCompletion(message))) {
+		throw new Error('Build output disconnected before completion. Retrying…');
+	}
+	return messages;
+}
+
+// Reads the multiplexed /builds/stream SSE endpoint for all concurrent running builds.
+export async function readMultiplexedBuildStream(
+	url: string,
+	signal: AbortSignal,
+	onMessage: (message: OutputMessage) => void
+) {
+	const response = await fetch(url, { signal, headers: { accept: 'text/event-stream' } });
+	if (!response.ok) {
+		throw new StreamHttpError(
+			`Loading build output stream failed (${response.status}): ${await response.text()}`,
+			response.status
+		);
+	}
+	await readSseResponse(response, onMessage);
+	if (!signal.aborted) {
+		throw new Error('Build output stream disconnected. Retrying…');
 	}
 }

@@ -2,8 +2,12 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 
 import {
+	projectHasRunningBuild,
 	projectPendingStatus,
 	projectStateRank,
+	serviceCanStreamLogs,
+	serviceHasRunningBuild,
+	serviceLogPendingMessage,
 	servicePendingStatus,
 	serviceStateRank
 } from '../src/lib/central/service-state.ts';
@@ -201,4 +205,45 @@ test('all displayed pending operations receive the same active sorting priority'
 		assert.equal(projectStateRank('uncreated', parentStatus), projectStateRank('running'), kind);
 		assert.equal(serviceStateRank('uncreated', childStatus), serviceStateRank('running'), kind);
 	}
+});
+
+test('container log streaming waits while a service is uncreated or building', () => {
+	const uncreatedWeb = { ...web, state: 'uncreated' as const };
+	assert.equal(serviceCanStreamLogs(uncreatedWeb, [], []), false);
+	assert.equal(
+		serviceLogPendingMessage(uncreatedWeb, [], []),
+		'Container has not been created yet.'
+	);
+	assert.equal(
+		serviceLogPendingMessage(uncreatedWeb, [], [
+			{ kind: 'start', projectId: project.id, serviceId: web.id }
+		]),
+		'Starting container…'
+	);
+
+	// Even when a start/restart action overrides pending status text, a running build blocks log streaming.
+	assert.equal(serviceHasRunningBuild(web, [build]), true);
+	assert.equal(projectHasRunningBuild(project, [build]), true);
+	assert.equal(projectHasRunningBuild(unrelated, [build]), false);
+	assert.equal(
+		serviceCanStreamLogs(web, [build], [
+			{ kind: 'start', projectId: project.id, serviceId: web.id }
+		]),
+		false
+	);
+	assert.equal(
+		serviceLogPendingMessage(web, [build], [
+			{ kind: 'restart', projectId: project.id, serviceId: web.id }
+		]),
+		'Build in progress…'
+	);
+
+	// Unrelated sibling services remain streamable when only web is building.
+	assert.equal(serviceCanStreamLogs(worker, [build], []), true);
+	assert.equal(serviceLogPendingMessage(worker, [build], []), '');
+
+	// Once the build completes, streaming is allowed again for created/running containers.
+	const finishedBuild = { ...build, status: 'succeeded' as const };
+	assert.equal(serviceCanStreamLogs(web, [finishedBuild], []), true);
+	assert.equal(serviceLogPendingMessage(web, [finishedBuild], []), '');
 });

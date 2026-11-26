@@ -5,9 +5,11 @@
 	import { onMount, tick } from 'svelte';
 
 	import Icon from '$lib/components/Icon.svelte';
+	import MiddleEllipsis from '$lib/components/MiddleEllipsis.svelte';
 	import ProjectServicesList from '$lib/components/ProjectServicesList.svelte';
 	import ShellLink from '$lib/components/ShellLink.svelte';
 	import ResourceMonitor from '$lib/components/ResourceMonitor.svelte';
+	import { keepOutputPinned } from '$lib/central/log-scroll';
 	import { containerShellTarget, shellActionLabel } from '$lib/shell/launch';
 	import {
 		buildTitle,
@@ -33,15 +35,17 @@
 		buildCompletion,
 		parseOutputMessage,
 		readBuildOutput,
+		readMultiplexedBuildStream,
+		StreamHttpError,
 		type OutputMessage
 	} from '$lib/central/output-stream';
 	import {
 		diskBuildFailures,
 		memoryBuildFailures,
-		resourcePressure,
 		type ResourcePressure
 	} from '$lib/central/resource-state';
 	import {
+		allBuildsStreamUrl,
 		appendLog,
 		areProjectServicesStoppedWithoutError,
 		buildsCollection,
@@ -77,6 +81,7 @@
 		logsCollection,
 		pauseServices,
 		projectsCollection,
+		projectHasRunningBuild,
 		projectStateRank,
 		refreshProjectsFromServer,
 		removeServices,
@@ -86,7 +91,10 @@
 		selectProject,
 		settingsCollection,
 		servicesCollection,
+		serviceCanStreamLogs,
+		serviceLogPendingMessage,
 		servicePendingStatus,
+		serviceStateRank,
 		projectPendingStatus,
 		setConnectionState,
 		setProjectExpanded,
@@ -171,6 +179,7 @@
 		percent?: number;
 		pressure?: ResourcePressure;
 		descriptor?: boolean;
+		onclick?: () => void;
 	};
 
 	type HashSelection = {
@@ -179,7 +188,7 @@
 	};
 
 	const DEFAULT_SIDEBAR_WIDTH = 352;
-	const MIN_SIDEBAR_WIDTH = 248;
+	const MIN_SIDEBAR_WIDTH = 188;
 	const MIN_PANEL_WIDTH = 320;
 	const MAX_SIDEBAR_WIDTH = 560;
 
@@ -229,6 +238,13 @@
 	let toastSequence = 0;
 	const buildStreamControllers = new Map<string, AbortController>();
 	const capturedBuilds = new Set<string>();
+	const buildCompletionWaiters = new Map<string, Set<(status: 'succeeded' | 'failed') => void>>();
+	const MAX_FALLBACK_LIVE_BUILD_STREAMS = 2;
+	let allBuildsStreamController: AbortController | null = null;
+	let allBuildsStreamSupported = true;
+	let allBuildsStreamReconnectTimer: number | null = null;
+	let completedBuildSyncController: AbortController | null = null;
+	let completedBuildSyncActive = false;
 	let buildStreamErrors = $state<Record<string, string>>({});
 	let buildHistoryError = $state('');
 	let refreshingBuilds = false;
@@ -403,7 +419,6 @@
 	const ACTION_SETTLE_ATTEMPTS = 8;
 	const ACTION_SETTLE_DELAY_MS = 350;
 	const LS_POLL_INTERVAL_MS = 10_000;
-	const BUILD_STREAM_END_THRESHOLD_PX = 24;
 
 	function parseSelectionHash(hash: string): HashSelection | null {
 		const raw = hash.replace(/^#/, '').replace(/^\?/, '');
@@ -602,11 +617,6 @@
 		window.addEventListener('mouseup', handleUp, { once: true });
 	}
 
-	function statusTooltipText() {
-		if (uiState?.status === 'error') return uiState.statusDetail || 'Connection error';
-		return autoRefreshPaused ? 'Resume updates' : 'Pause updates';
-	}
-
 	function formatBuildTime(value: string | null) {
 		if (!value) {
 			return '';
@@ -671,40 +681,6 @@
 	function toggleBuildErrors(buildId: string) {
 		buildErrorFilters[buildId] = !buildErrorFilters[buildId];
 		buildPanels[buildId] = true;
-	}
-
-	function keepBuildOutputPinned(node: HTMLElement) {
-		let pinnedToEnd = true;
-		let animationFrame = 0;
-
-		const isAtEnd = () =>
-			node.scrollHeight - node.scrollTop - node.clientHeight <= BUILD_STREAM_END_THRESHOLD_PX;
-
-		const rememberScrollPosition = () => {
-			pinnedToEnd = isAtEnd();
-		};
-
-		const scrollToEnd = () => {
-			window.cancelAnimationFrame(animationFrame);
-			animationFrame = window.requestAnimationFrame(() => {
-				if (pinnedToEnd) {
-					node.scrollTop = node.scrollHeight;
-				}
-			});
-		};
-
-		const observer = new MutationObserver(scrollToEnd);
-		node.addEventListener('scroll', rememberScrollPosition, { passive: true });
-		observer.observe(node, { childList: true, subtree: true, characterData: true });
-		scrollToEnd();
-
-		return {
-			destroy() {
-				window.cancelAnimationFrame(animationFrame);
-				observer.disconnect();
-				node.removeEventListener('scroll', rememberScrollPosition);
-			}
-		};
 	}
 
 	function buildStreamEntriesForBuild(buildId: string) {
@@ -898,7 +874,7 @@
 			return '';
 		}
 
-		if (projectRestarting(project)) {
+		if (isProjectRestarting(project, sidebarServices)) {
 			return 'state-chip-exited';
 		}
 
@@ -934,7 +910,7 @@
 	}
 
 	function serviceDisplayChipClass(project: ComposeProject | undefined, service: ComposeService) {
-		if (isServiceRestarting(service, activeActions)) {
+		if (isServiceRestarting(service)) {
 			return 'state-chip-exited';
 		}
 
@@ -958,6 +934,30 @@
 		return buildId ? currentBuilds().find((build) => build.id === buildId) : undefined;
 	}
 
+	function resolveBuildCompletionWaiters(buildId: string, status: 'succeeded' | 'failed') {
+		const waiters = buildCompletionWaiters.get(buildId);
+		if (!waiters) return;
+		buildCompletionWaiters.delete(buildId);
+		for (const resolve of waiters) {
+			resolve(status);
+		}
+	}
+
+	function waitForBuildCompletion(buildId: string): Promise<'succeeded' | 'failed'> {
+		const existing = currentBuilds().find((entry) => entry.id === buildId);
+		if (existing && existing.status !== 'running') {
+			return Promise.resolve(existing.status === 'failed' ? 'failed' : 'succeeded');
+		}
+		return new Promise((resolve) => {
+			let waiters = buildCompletionWaiters.get(buildId);
+			if (!waiters) {
+				waiters = new Set();
+				buildCompletionWaiters.set(buildId, waiters);
+			}
+			waiters.add(resolve);
+		});
+	}
+
 	function setBuildStatus(buildId: string, status: 'running' | 'succeeded' | 'failed') {
 		const nextBuilds = currentBuilds().map((build) =>
 			build.id === buildId
@@ -971,6 +971,9 @@
 		);
 
 		hydrateBuilds(nextBuilds);
+		if (status !== 'running') {
+			resolveBuildCompletionWaiters(buildId, status);
+		}
 	}
 
 	function ensureWatchBuild(project: Pick<ComposeProject, 'id' | 'name'>, service?: ComposeService) {
@@ -1167,6 +1170,14 @@
 
 		const key = serviceLogKey(project.id, service.id);
 
+		if (!serviceCanStreamLogs(service, currentBuilds(), activeActions)) {
+			closeServiceLogStream(key);
+			if (serviceLogStreamErrors[key]) {
+				serviceLogStreamErrors = { ...serviceLogStreamErrors, [key]: '' };
+			}
+			return;
+		}
+
 		if (serviceLogEventSources.has(key)) {
 			return;
 		}
@@ -1236,6 +1247,17 @@
 			serviceLogStreamErrors = { ...serviceLogStreamErrors, [key]: '' };
 		};
 		source.onerror = () => {
+			const latestService =
+				sidebarServices.find((entry) => entry.id === service.id) ?? service;
+			const liveBuilds = currentBuilds();
+			if (
+				!serviceCanStreamLogs(latestService, liveBuilds, activeActions) ||
+				Boolean(servicePendingStatus(latestService, liveBuilds, activeActions))
+			) {
+				closeServiceLogStream(key);
+				serviceLogStreamErrors = { ...serviceLogStreamErrors, [key]: '' };
+				return;
+			}
 			serviceLogStreamErrors = {
 				...serviceLogStreamErrors,
 				[key]: 'Log stream disconnected. Reconnecting…'
@@ -1401,7 +1423,7 @@
 					finishedAt: existing.finishedAt
 				};
 			upsertLocalBuild(build);
-			subscribeToBuild(build);
+			syncBuildStreams(currentBuilds());
 		}
 
 		if (startResult.watching || startResult.watchUrl) {
@@ -1423,14 +1445,18 @@
 					buildStreamControllers.delete(build.id);
 					capturedBuilds.delete(build.id);
 					buildStreamEntries = buildStreamEntries.filter((entry) => entry.buildId !== build.id);
+					resolveBuildCompletionWaiters(build.id, 'failed');
 				}
 			}
 			const nextBuilds = mergeBuilds(currentBuilds(), incoming);
 			hydrateBuilds(nextBuilds);
 			buildHistoryError = '';
 			for (const build of nextBuilds) {
-				if (build.streamUrl && !capturedBuilds.has(build.id)) subscribeToBuild(build);
+				if (build.status !== 'running') {
+					resolveBuildCompletionWaiters(build.id, build.status === 'failed' ? 'failed' : 'succeeded');
+				}
 			}
+			syncBuildStreams(nextBuilds);
 			return nextBuilds;
 		} catch (error) {
 			buildHistoryError = errorMessage(error, 'Build history is unavailable. Retrying…');
@@ -1440,28 +1466,221 @@
 		}
 	}
 
+	function buildEntryFromMessage(
+		buildId: string,
+		projectId: string,
+		message: OutputMessage,
+		index: number
+	): BuildStreamEntry {
+		return {
+			id: `${buildId}:${index}`,
+			buildId,
+			projectId,
+			time: formatBuildTime(message.time ?? ''),
+			source: message.source || 'Compose',
+			stream: message.stream || '',
+			message: message.message
+		};
+	}
+
+	function replaceBuildStreamOutput(buildId: string, projectId: string, messages: OutputMessage[]) {
+		buildStreamEntries = [
+			...buildStreamEntries.filter((entry) => entry.buildId !== buildId),
+			...messages.map((message, index) => buildEntryFromMessage(buildId, projectId, message, index))
+		];
+	}
+
+	function buildMatchesSelectedProject(build: ComposeBuild) {
+		return Boolean(
+			selectedProject &&
+				(build.projectId === selectedProject.id || build.projectName === selectedProject.name)
+		);
+	}
+
+	function closeAllBuildsStream() {
+		if (allBuildsStreamReconnectTimer !== null) {
+			window.clearTimeout(allBuildsStreamReconnectTimer);
+			allBuildsStreamReconnectTimer = null;
+		}
+		if (allBuildsStreamController) {
+			allBuildsStreamController.abort();
+			allBuildsStreamController = null;
+		}
+	}
+
+	function ensureAllBuildsStream() {
+		if (!uiState || disposed || !allBuildsStreamSupported || allBuildsStreamController) return;
+		if (allBuildsStreamReconnectTimer !== null) {
+			window.clearTimeout(allBuildsStreamReconnectTimer);
+			allBuildsStreamReconnectTimer = null;
+		}
+		const controller = new AbortController();
+		allBuildsStreamController = controller;
+		const streamUrl = allBuildsStreamUrl(uiState);
+		const seenPerBuild = new Map<string, number>();
+
+		for (const build of currentBuilds()) {
+			if (build.status === 'running' && buildStreamErrors[build.id]) {
+				buildStreamErrors = { ...buildStreamErrors, [build.id]: '' };
+			}
+		}
+
+		void (async () => {
+			try {
+				await readMultiplexedBuildStream(streamUrl, controller.signal, (message) => {
+					const buildId = message.buildId?.trim();
+					if (!buildId) return;
+					if (buildStreamErrors[buildId]) {
+						buildStreamErrors = { ...buildStreamErrors, [buildId]: '' };
+					}
+					const index = seenPerBuild.get(buildId) ?? 0;
+					seenPerBuild.set(buildId, index + 1);
+					const build = currentBuilds().find((entry) => entry.id === buildId);
+					const projectId = build?.projectId || message.project || '';
+					const existingCount = buildStreamEntriesForBuild(buildId).length;
+					if (index >= existingCount) {
+						buildStreamEntries.push(buildEntryFromMessage(buildId, projectId, message, index));
+					}
+					const status = buildCompletion(message);
+					if (status) {
+						setBuildStatus(buildId, status);
+						capturedBuilds.delete(buildId);
+						void refreshBuildState();
+						syncBuildStreams(currentBuilds());
+					}
+				});
+			} catch (error) {
+				if (controller.signal.aborted || disposed) return;
+				if (error instanceof StreamHttpError && error.status === 404) {
+					allBuildsStreamSupported = false;
+					syncBuildStreams(currentBuilds());
+					return;
+				}
+				const hasRunning = currentBuilds().some(
+					(entry) => entry.kind !== 'watch' && entry.streamUrl && entry.status === 'running'
+				);
+				if (hasRunning && allBuildsStreamReconnectTimer === null) {
+					allBuildsStreamReconnectTimer = window.setTimeout(() => {
+						allBuildsStreamReconnectTimer = null;
+						syncBuildStreams(currentBuilds());
+					}, 1500);
+				}
+			} finally {
+				if (allBuildsStreamController === controller) {
+					allBuildsStreamController = null;
+				}
+			}
+		})();
+	}
+
+	function pumpCompletedBuildQueue() {
+		if (!uiState || disposed || completedBuildSyncActive) return;
+		const candidates = currentBuilds()
+			.filter(
+				(entry) =>
+					entry.kind !== 'watch' &&
+					Boolean(entry.streamUrl) &&
+					entry.status !== 'running' &&
+					!capturedBuilds.has(entry.id) &&
+					!buildStreamControllers.has(entry.id)
+			)
+			.sort((left, right) => {
+				const selectedDiff =
+					Number(buildMatchesSelectedProject(right)) - Number(buildMatchesSelectedProject(left));
+				if (selectedDiff !== 0) return selectedDiff;
+				const failedDiff =
+					Number(right.status === 'failed') - Number(left.status === 'failed');
+				if (failedDiff !== 0) return failedDiff;
+				return (Date.parse(right.startedAt || '') || 0) - (Date.parse(left.startedAt || '') || 0);
+			});
+
+		const next = candidates[0];
+		if (!next || !next.streamUrl) return;
+
+		completedBuildSyncActive = true;
+		const controller = new AbortController();
+		completedBuildSyncController = controller;
+		const streamUrl = resolveBuildStreamUrl(uiState, next.streamUrl);
+
+		void (async () => {
+			let shouldContinue = false;
+			try {
+				const messages = await readBuildOutput(streamUrl, controller.signal, () => {});
+				if (controller.signal.aborted || disposed) return;
+				replaceBuildStreamOutput(next.id, next.projectId, messages);
+				if (buildStreamErrors[next.id]) {
+					buildStreamErrors = { ...buildStreamErrors, [next.id]: '' };
+				}
+				capturedBuilds.add(next.id);
+				shouldContinue = true;
+			} catch (error) {
+				if (!controller.signal.aborted && !disposed) {
+					if (error instanceof StreamHttpError && error.status === 404) {
+						capturedBuilds.add(next.id);
+						shouldContinue = true;
+					} else {
+						buildStreamErrors = {
+							...buildStreamErrors,
+							[next.id]: errorMessage(error, 'Build output is unavailable. Retrying…')
+						};
+					}
+				}
+			} finally {
+				if (completedBuildSyncController === controller) {
+					completedBuildSyncController = null;
+				}
+				completedBuildSyncActive = false;
+				if (shouldContinue && !disposed) {
+					pumpCompletedBuildQueue();
+				}
+			}
+		})();
+	}
+
+	function syncBuildStreams(list: ComposeBuild[] = currentBuilds()) {
+		if (!uiState || disposed) return;
+		const runningBuilds = list
+			.filter((entry) => entry.kind !== 'watch' && Boolean(entry.streamUrl) && entry.status === 'running')
+			.sort((left, right) => {
+				const selectedDiff =
+					Number(buildMatchesSelectedProject(right)) - Number(buildMatchesSelectedProject(left));
+				if (selectedDiff !== 0) return selectedDiff;
+				return (Date.parse(right.startedAt || '') || 0) - (Date.parse(left.startedAt || '') || 0);
+			});
+
+		if (runningBuilds.length > 0) {
+			if (allBuildsStreamSupported) {
+				ensureAllBuildsStream();
+			} else {
+				for (const build of runningBuilds) {
+					if (buildStreamControllers.size >= MAX_FALLBACK_LIVE_BUILD_STREAMS) break;
+					subscribeToBuild(build);
+				}
+			}
+		} else {
+			closeAllBuildsStream();
+		}
+
+		pumpCompletedBuildQueue();
+	}
+
+	function retryBuildOutput(build: ComposeBuild) {
+		buildStreamErrors = { ...buildStreamErrors, [build.id]: '' };
+		if (build.status === 'running' && allBuildsStreamSupported) {
+			closeAllBuildsStream();
+			ensureAllBuildsStream();
+			return;
+		}
+		capturedBuilds.delete(build.id);
+		subscribeToBuild(build);
+	}
+
 	function subscribeToBuild(build: ComposeBuild) {
 		if (!uiState || disposed || !build.streamUrl || buildStreamControllers.has(build.id)) return;
 		const controller = new AbortController();
 		buildStreamControllers.set(build.id, controller);
 		buildStreamErrors = { ...buildStreamErrors, [build.id]: '' };
 		const streamUrl = resolveBuildStreamUrl(uiState, build.streamUrl);
-		const toEntries = (messages: OutputMessage[]): BuildStreamEntry[] =>
-			messages.map((message, index) => ({
-				id: `${build.id}:${index}`,
-				buildId: build.id,
-				projectId: build.projectId,
-				time: formatBuildTime(message.time ?? ''),
-				source: message.source || 'Compose',
-				stream: message.stream || '',
-				message: message.message
-			}));
-		const replaceOutput = (messages: OutputMessage[]) => {
-			buildStreamEntries = [
-				...buildStreamEntries.filter((entry) => entry.buildId !== build.id),
-				...toEntries(messages)
-			];
-		};
 		const capturedLength = buildStreamEntriesForBuild(build.id).length;
 		void (async () => {
 			const attempt: OutputMessage[] = [];
@@ -1470,10 +1689,9 @@
 					attempt.push(message);
 					// Keep previously captured output visible until replay has caught up.
 					if (attempt.length > capturedLength) {
-						buildStreamEntries.push({
-							...toEntries([message])[0],
-							id: `${build.id}:${attempt.length - 1}`
-						});
+						buildStreamEntries.push(
+							buildEntryFromMessage(build.id, build.projectId, message, attempt.length - 1)
+						);
 					}
 					const status = buildCompletion(message);
 					if (status) setBuildStatus(build.id, status);
@@ -1484,7 +1702,7 @@
 					messages = await readBuildOutput(streamUrl, controller.signal, () => {});
 				}
 				if (controller.signal.aborted) return;
-				replaceOutput(messages);
+				replaceBuildStreamOutput(build.id, build.projectId, messages);
 				capturedBuilds.add(build.id);
 				void refreshBuildState();
 			} catch (error) {
@@ -1707,6 +1925,10 @@
 			document.removeEventListener('visibilitychange', poll);
 			window.removeEventListener('hashchange', handleHashChange);
 			window.clearInterval(intervalId);
+			closeAllBuildsStream();
+			completedBuildSyncController?.abort();
+			completedBuildSyncController = null;
+			buildCompletionWaiters.clear();
 			for (const source of buildStreamControllers.values()) {
 				source.abort();
 			}
@@ -1720,6 +1942,23 @@
 			}
 			serviceLogEventSources.clear();
 		};
+	});
+
+	$effect(() => {
+		const project = selectedProject;
+		if (!project || !uiState) return;
+		for (const service of selectedServices) {
+			if (!serviceLogOpen(project, service)) continue;
+			const key = serviceLogKey(project.id, service.id);
+			if (!serviceCanStreamLogs(service, builds, activeActions)) {
+				closeServiceLogStream(key);
+				if (serviceLogStreamErrors[key]) {
+					serviceLogStreamErrors = { ...serviceLogStreamErrors, [key]: '' };
+				}
+			} else if (!serviceLogEventSources.has(key)) {
+				subscribeToServiceLogs(project, service);
+			}
+		}
 	});
 
 	$effect(() => {
@@ -2115,7 +2354,12 @@
 		if (runtimeStatus === null || runtimeStatus.hostResources) {
 			groups.push({ label: 'Host', metrics: hostMetrics() });
 		}
-		groups.push({ label: 'VM', metrics: vmMetrics() });
+		groups.push({
+			label: 'VM',
+			metrics: vmMetrics().map((metric) =>
+				metric.label === 'DISK FREE' ? { ...metric, onclick: openDiskUsage } : metric
+			)
+		});
 		if (selectedProject) {
 			groups.push({
 				label: selectedResourceService ? 'Service' : 'Project',
@@ -2124,19 +2368,23 @@
 		}
 		const failures: ResourceMetric[] = [];
 		if (diskBuildFailure) {
+			const failedBuild = diskBuildFailure.build;
 			failures.push({
 				label: 'Build out of disk space',
-				value: diskBuildFailure.build.targetName || diskBuildFailure.build.projectName,
+				value: failedBuild.targetName || failedBuild.projectName,
 				tooltip: diskBuildFailure.message,
-				pressure: 'critical'
+				pressure: 'critical',
+				onclick: () => void showResourceBuildFailure(failedBuild)
 			});
 		}
 		if (memoryBuildFailure) {
+			const failedBuild = memoryBuildFailure.build;
 			failures.push({
 				label: 'Build out of memory',
-				value: memoryBuildFailure.build.targetName || memoryBuildFailure.build.projectName,
+				value: failedBuild.targetName || failedBuild.projectName,
 				tooltip: memoryBuildFailure.message,
-				pressure: 'critical'
+				pressure: 'critical',
+				onclick: () => void showResourceBuildFailure(failedBuild)
 			});
 		}
 		if (failures.length) groups.push({ label: 'Builds', metrics: failures });
@@ -2396,6 +2644,29 @@
 	function projectCanStop(project: ComposeProject) {
 		const aggregateState = projectAggregateState(project);
 		return ['running', 'paused', 'restarting', 'mixed'].includes(aggregateState);
+	}
+
+	function projectFirstRunningService(project: ComposeProject): ComposeService | undefined {
+		const sortBy = uiState?.sortBy ?? 'status';
+		const entries = sidebarServices
+			.filter((service) => service.projectId === project.id)
+			.sort((left, right) => {
+				if (sortBy === 'status') {
+					return (
+						serviceStateRank(left.state, servicePendingStatusLabel(project, left)) -
+							serviceStateRank(right.state, servicePendingStatusLabel(project, right)) ||
+						left.serviceName.localeCompare(right.serviceName) ||
+						left.containerName.localeCompare(right.containerName)
+					);
+				}
+
+				return (
+					left.serviceName.localeCompare(right.serviceName) ||
+					left.containerName.localeCompare(right.containerName)
+				);
+			});
+
+		return entries.find((service) => service.state === 'running');
 	}
 
 	function normalizeProjectStatusState(
@@ -2744,6 +3015,22 @@
 				serviceQueryEpoch += 1;
 			}
 
+			const extraRunningProjectIds = result.projects
+				.filter((project) => {
+					if (serviceProjectIds.includes(project.id)) return false;
+					const aggregate = projectAggregateState(project);
+					return aggregate === 'running' || aggregate === 'mixed';
+				})
+				.map((project) => project.id);
+
+			if (extraRunningProjectIds.length) {
+				void reloadProjectServices(extraRunningProjectIds)
+					.then(() => {
+						serviceQueryEpoch += 1;
+					})
+					.catch(() => {});
+			}
+
 			if (!options?.silent || uiState.status !== 'connected') {
 				setConnectionState('connected', 'Connected and synchronized.');
 			}
@@ -2788,6 +3075,30 @@
 		appendLog(project.id, 'ok', logMessage);
 	}
 
+	async function startProjectAndAwaitBuild(
+		project: ComposeProject,
+		path: string,
+		watching: boolean,
+		serviceNames?: string[],
+		service?: ComposeService,
+		options?: { removeOrphans?: boolean }
+	) {
+		if (!uiState) return;
+		const startResult = await startProject(uiState, path, watching, serviceNames, true, {
+			...options,
+			async: !watching
+		});
+		registerStartedBuild(project, startResult, service);
+		if (startResult.accepted && startResult.buildId) {
+			const status = await waitForBuildCompletion(startResult.buildId);
+			if (status === 'failed') {
+				throw new Error(
+					`Build failed for ${service?.serviceName ?? project.name}. See build output.`
+				);
+			}
+		}
+	}
+
 	async function handleStartStopToggle(project = selectedProject, service?: ComposeService) {
 		if (!project || !uiState) {
 			return;
@@ -2823,15 +3134,14 @@
 				});
 				setConnectionState('connected', `Stopped ${service?.serviceName ?? project.name}.`);
 			} else if (service && service.state === 'uncreated') {
-				const startResult = await startProject(
-					uiState,
+				await startProjectAndAwaitBuild(
+					project,
 					actionPaths[0],
 					project.watching,
 					serviceNames,
-					true,
+					service,
 					{ removeOrphans: composeActionPaths(project).length === 1 }
 				);
-				registerStartedBuild(project, startResult, service);
 				await syncAfterAction(project, `Started ${service.serviceName} in ${project.name} via /up.`, {
 					serviceNames,
 					serviceId: service.id,
@@ -2852,15 +3162,14 @@
 				setConnectionState('connected', `Started ${service.serviceName}.`);
 			} else if (project.state === 'uncreated') {
 				for (const path of composeStartupPaths(project)) {
-					const startResult = await startProject(
-						uiState,
+					await startProjectAndAwaitBuild(
+						project,
 						path,
 						project.watching,
 						undefined,
-						true,
+						undefined,
 						{ removeOrphans: actionPaths.length === 1 }
 					);
-					registerStartedBuild(project, startResult);
 				}
 				await syncAfterAction(project, `Started ${project.name} via /up.`, {
 					settleState: 'running'
@@ -2868,15 +3177,14 @@
 				setConnectionState('connected', `Started ${project.name}.`);
 			} else {
 				for (const path of composeStartupPaths(project)) {
-					const startResult = await startProject(
-						uiState,
+					await startProjectAndAwaitBuild(
+						project,
 						path,
 						project.watching,
 						undefined,
-						true,
+						undefined,
 						{ removeOrphans: actionPaths.length === 1 }
 					);
-					registerStartedBuild(project, startResult);
 				}
 				await syncAfterAction(project, `Started ${project.name} via /up --build.`, {
 					settleState: 'running'
@@ -2966,15 +3274,14 @@
 			}
 
 			for (const path of composeStartupPaths(project, service, keepWatching)) {
-				const startResult = await startProject(
-					uiState,
+				await startProjectAndAwaitBuild(
+					project,
 					path,
 					keepWatching,
 					serviceNames,
-					true,
+					service,
 					{ removeOrphans: composeActionPaths(project).length === 1 }
 				);
-				registerStartedBuild(project, startResult, service);
 			}
 			await syncAfterAction(project, `Recreated ${targetName} via /up ${keepWatching ? '--watch ' : ''}--build.`, {
 				serviceNames,
@@ -3433,7 +3740,15 @@
 				</button>
 			</span>
 			<div class="mobile-monitor">
-				<ResourceMonitor groups={monitoringGroups()} {refreshing} onrefresh={handleManualRefresh} />
+				<ResourceMonitor
+					groups={monitoringGroups()}
+					{refreshing}
+					connectionStatus={uiState?.status ?? 'connecting'}
+					connectionDetail={uiState?.statusDetail ?? ''}
+					{autoRefreshPaused}
+					onrefresh={handleManualRefresh}
+					ontoggleAutoRefresh={toggleAutoRefresh}
+				/>
 			</div>
 		</div>
 
@@ -3443,6 +3758,7 @@
 		<div class="tree" role="tree" aria-label="Compose projects">
 			{#if visibleProjects.length}
 				{#each visibleProjects as project (project.id)}
+					{@const firstRunningService = projectFirstRunningService(project)}
 					<div class="project-group">
 						<div
 							class:selected={selectedProject?.id === project.id && !selectedContainerId}
@@ -3485,7 +3801,7 @@
 											class={projectIconTone(project)}
 											spinning={projectStartButtonSpinning(project)}
 										/>
-										{project.name}
+										<span class="project-name-text">{project.name}</span>
 									</span>
 									{#if shouldShowProjectRowStatus(project)}
 										<span class="project-status">{projectPendingStatusLabel(project) || projectRowStatusLabel(project)}</span>
@@ -3503,6 +3819,19 @@
 							<span class="row-tooltip-bubble" aria-hidden="true">{projectRowTooltipText(project)}</span>
 
 							<div class="row-actions">
+								{#if firstRunningService}
+									<span class="tooltip-anchor" data-tooltip={`Open ${composeServiceUrl(firstRunningService)}`}>
+										<a
+											class="overlay-button service-link"
+											href={composeServiceUrl(firstRunningService)}
+											target="_blank"
+											rel="external noreferrer"
+											aria-label={`Open ${firstRunningService.serviceName} in browser`}
+										>
+											<Icon name="link" size={13} />
+										</a>
+									</span>
+								{/if}
 								{#if projectCanStart(project) || projectCanStop(project)}
 									<span
 										class="tooltip-anchor"
@@ -3642,117 +3971,113 @@
 				</button>
 				<h2>{diskPageOpen ? 'VM storage' : selectedProject?.name ?? 'Compose Projects'}</h2>
 			</div>
-			<div class="resource-strip" aria-label="Resource usage">
-				{#if diskBuildFailure}
-					<button
-						class="resource-chip resource-failure"
-						type="button"
-						data-pressure="critical"
-						data-tooltip={`${diskBuildFailure.message}\nBuild output`}
-						onclick={() => void showResourceBuildFailure(diskBuildFailure.build)}
-					>
-						<strong
-							>{diskBuildFailure.build.targetName || diskBuildFailure.build.projectName}: Build
-							out of disk space</strong
-						>
-					</button>
-				{/if}
-				{#if memoryBuildFailure}
-					<button
-						class="resource-chip resource-failure"
-						type="button"
-						data-pressure="critical"
-						data-tooltip={`${memoryBuildFailure.message}\nBuild output`}
-						onclick={() => void showResourceBuildFailure(memoryBuildFailure.build)}
-					>
-						<strong
-							>{memoryBuildFailure.build.targetName || memoryBuildFailure.build.projectName}: Build
-							out of memory</strong
-						>
-					</button>
-				{/if}
-				{#if runtimeStatus === null || runtimeStatus.hostResources}
-					<div class="resource-group">
-						<span class="resource-group-label">Host</span>
-						{#each hostMetrics() as metric (`host-${metric.label}`)}
-							<span
-								class="resource-chip"
-								data-pressure={resourcePressure(metric.percent)}
-								data-tooltip={metric.tooltip}
+			{#if !diskPageOpen && selectedProject}
+				{@const firstRunningService = projectFirstRunningService(selectedProject)}
+				<div class="panel-project-actions" aria-label={`Actions for ${selectedProject.name}`}>
+					{#if firstRunningService}
+						<span class="tooltip-anchor" data-tooltip={`Open ${composeServiceUrl(firstRunningService)}`}>
+							<a
+								class="main-action-button"
+								href={composeServiceUrl(firstRunningService)}
+								target="_blank"
+								rel="external noreferrer"
+								aria-label={`Open ${firstRunningService.serviceName} in browser`}
 							>
-								<span>{metric.label}</span>
-								<strong>{metric.value}</strong>
-							</span>
-						{/each}
-					</div>
-				{/if}
-				<div class="resource-group">
-					<span class="resource-group-label">VM</span>
-					{#each vmMetrics() as metric (`vm-${metric.label}`)}
-						{#if metric.label === 'DISK FREE'}
-							<button
-								type="button"
-								class="resource-chip disk-link"
-								aria-label="Open VM disk usage"
-								aria-pressed={diskPageOpen}
-								onclick={openDiskUsage}
-								data-pressure={metric.pressure ?? resourcePressure(metric.percent)}
-								data-tooltip={metric.tooltip}
-							>
-								<span>{metric.label}</span><strong>{metric.value}</strong>
-							</button>
-						{:else}
-							<span
-								class="resource-chip"
-								data-descriptor={metric.descriptor}
-								data-pressure={metric.pressure ?? resourcePressure(metric.percent)}
-								data-tooltip={metric.tooltip}
-							>
-								<span>{metric.label}</span>
-								<strong>{metric.value}</strong>
-							</span>
-						{/if}
-					{/each}
-				</div>
-				{#if selectedProject}
-					<div class="resource-group">
-						<span class="resource-group-label">{selectedResourceService ? 'Service' : 'Project'}</span>
-						{#each selectedResourceMetrics() as metric (`selected-${metric.label}`)}
-							<span
-								class="resource-chip"
-								data-descriptor={metric.descriptor}
-								data-pressure={metric.pressure ?? resourcePressure(metric.percent)}
-								data-tooltip={metric.tooltip}
-							>
-								<span>{metric.label}</span>
-								<strong>{metric.value}</strong>
-							</span>
-						{/each}
-					</div>
-				{/if}
-			</div>
-			<ShellLink config={uiState} target={{ kind: 'vm' }} label="Open VM shell" />
-			<button
-				class="status-line"
-				type="button"
-				aria-pressed={autoRefreshPaused}
-				aria-label={autoRefreshPaused ? 'Resume updates' : 'Pause updates'}
-				data-tooltip={statusTooltipText()}
-				onmousedown={toggleAutoRefresh}
-			>
-				<span
-					class:paused-status={autoRefreshPaused}
-					class:connected={uiState?.status === 'connected'}
-					class:error-state={uiState?.status === 'error'}
-					class="status-dot"
-				>
-					{#if autoRefreshPaused}
-						<Icon name="pause" size={10} stroke={2.4} />
+								<Icon name="link" size={13} />
+							</a>
+						</span>
 					{/if}
-				</span>
-			</button>
-			<div class="mobile-monitor">
-				<ResourceMonitor groups={monitoringGroups()} {refreshing} onrefresh={handleManualRefresh} />
+					{#if projectCanStart(selectedProject) || projectCanStop(selectedProject)}
+						<span
+							class="tooltip-anchor"
+							data-tooltip={`${projectCanStop(selectedProject) ? 'Stop' : 'Start'} ${selectedProject.name}`}
+						>
+							<button
+								class="main-action-button"
+								type="button"
+								aria-label={`${projectCanStop(selectedProject) ? 'Stop' : 'Start'} ${selectedProject.name}`}
+								onclick={() => void handleStartStopToggle(selectedProject)}
+								disabled={projectCanStop(selectedProject)
+									? actionPending(selectedProject)
+									: startActionDisabled(selectedProject)}
+							>
+								<Icon
+									name={actionActive('stop', selectedProject)
+										? 'refresh'
+										: projectCanStop(selectedProject)
+											? 'stop'
+											: 'play'}
+									size={13}
+									spinning={actionActive('stop', selectedProject)}
+								/>
+							</button>
+						</span>
+					{/if}
+					{#if projectCanStop(selectedProject)}
+						<span class="tooltip-anchor" data-tooltip={`Restart ${selectedProject.name}`}>
+							<button
+								class="main-action-button"
+								type="button"
+								aria-label={`Restart ${selectedProject.name}`}
+								onclick={() => void handleRestart(selectedProject)}
+								disabled={actionPending(selectedProject)}
+							>
+								<Icon
+									name="refresh"
+									size={13}
+									spinning={actionActive('restart', selectedProject)}
+								/>
+							</button>
+						</span>
+					{/if}
+					{#if isProjectFullyPaused(selectedProject)}
+						<span class="tooltip-anchor" data-tooltip={`Start ${selectedProject.name}`}>
+							<button
+								class="main-action-button"
+								type="button"
+								aria-label={`Start ${selectedProject.name}`}
+								onclick={() => void handlePauseToggle(selectedProject)}
+								disabled={startActionDisabled(selectedProject)}
+							>
+								<Icon name="play" size={13} />
+							</button>
+						</span>
+					{/if}
+					<span
+						class="tooltip-anchor"
+						data-tooltip={`${selectedProject.watching ? 'Stop watching' : 'Watch'} ${selectedProject.name}`}
+					>
+						<button
+							class="main-action-button"
+							type="button"
+							aria-label={`${selectedProject.watching ? 'Stop watching' : 'Watch'} ${selectedProject.name}`}
+							onclick={() => void handleWatchingToggle(selectedProject)}
+							disabled={actionPending(selectedProject)}
+						>
+							<Icon
+								name={actionActive('watching', selectedProject)
+									? 'refresh'
+									: selectedProject.watching
+										? 'eye-off'
+										: 'eye'}
+								size={13}
+								spinning={actionActive('watching', selectedProject)}
+							/>
+						</button>
+					</span>
+				</div>
+			{/if}
+			<div class="panel-header-controls">
+				<ShellLink config={uiState} target={{ kind: 'vm' }} label="Open VM shell" />
+				<ResourceMonitor
+					groups={monitoringGroups()}
+					{refreshing}
+					connectionStatus={uiState?.status ?? 'connecting'}
+					connectionDetail={uiState?.statusDetail ?? ''}
+					{autoRefreshPaused}
+					onrefresh={handleManualRefresh}
+					ontoggleAutoRefresh={toggleAutoRefresh}
+				/>
 			</div>
 		</header>
 		<RuntimeMemoryWarning runtime={runtimeStatus} />
@@ -3790,11 +4115,11 @@
 									}}
 								>
 									<span class="config-copy">
-										<span class="row-title">
+										<span class="row-title single-line-title">
 											<span class="config-chevron">
 												<Icon name="chevron" size={12} rotated={panel.open} />
 											</span>
-											{filePath}
+											<MiddleEllipsis text={filePath} />
 										</span>
 									</span>
 								</button>
@@ -3862,17 +4187,21 @@
 
 									<div class="service-overview-actions">
 										{#if errorCount > 0}
-											<button
-												class="log-error-filter has-errors"
-												type="button"
-												aria-label={`Filter ${service.serviceName} logs to errors`}
-												aria-pressed={errorsOnly}
-												title={errorsOnly ? 'Show all log lines' : 'Show only errors'}
-												onclick={() => toggleServiceLogErrors(selectedProject, service)}
+											<span
+												class="tooltip-anchor"
+												data-tooltip={errorsOnly ? 'Show all log lines' : 'Show only errors'}
 											>
-												<Icon name="warning" size={14} />
-												<span>{errorCount}</span>
-											</button>
+												<button
+													class="log-error-filter has-errors"
+													type="button"
+													aria-label={`Filter ${service.serviceName} logs to errors`}
+													aria-pressed={errorsOnly}
+													onclick={() => toggleServiceLogErrors(selectedProject, service)}
+												>
+													<Icon name="warning" size={14} />
+													<span>{errorCount}</span>
+												</button>
+											</span>
 										{/if}
 										<ShellLink
 											config={uiState}
@@ -3881,22 +4210,101 @@
 											compact
 										/>
 										{#if service.state === 'running'}
-											<a
-												class="service-overview-link"
-												href={composeServiceUrl(service)}
-												target="_blank"
-												rel="external noreferrer"
-												aria-label={`Open ${service.serviceName} in browser`}
-											>
-												<Icon name="link" size={13} />
-												<span>Open</span>
-											</a>
+											<span class="tooltip-anchor" data-tooltip={`Open ${composeServiceUrl(service)}`}>
+												<a
+													class="main-action-button"
+													href={composeServiceUrl(service)}
+													target="_blank"
+													rel="external noreferrer"
+													aria-label={`Open ${service.serviceName} in browser`}
+												>
+													<Icon name="link" size={13} />
+												</a>
+											</span>
 										{/if}
+										<span
+											class="tooltip-anchor"
+											data-tooltip={`${['running', 'paused', 'restarting'].includes(service.state) ? 'Stop' : 'Start'} ${service.serviceName}`}
+										>
+											<button
+												class="main-action-button"
+												type="button"
+												aria-label={`${['running', 'paused', 'restarting'].includes(service.state) ? 'Stop' : 'Start'} ${service.serviceName}`}
+												onclick={() => void handleStartStopToggle(selectedProject, service)}
+												disabled={['running', 'paused', 'restarting'].includes(service.state)
+													? actionPending(selectedProject, service)
+													: Boolean(servicePendingStatusLabel(selectedProject, service))}
+											>
+												<Icon
+													name={actionActive('stop', selectedProject, service)
+														? 'refresh'
+														: ['running', 'paused', 'restarting'].includes(service.state)
+															? 'stop'
+															: 'play'}
+													size={13}
+													spinning={actionActive('stop', selectedProject, service)}
+												/>
+											</button>
+										</span>
+										{#if service.state === 'running' || service.state === 'paused'}
+											<span class="tooltip-anchor" data-tooltip={`Restart ${service.serviceName}`}>
+												<button
+													class="main-action-button"
+													type="button"
+													aria-label={`Restart ${service.serviceName}`}
+													onclick={() => void handleRestart(selectedProject, service)}
+													disabled={actionPending(selectedProject, service)}
+												>
+													<Icon
+														name="refresh"
+														size={13}
+														spinning={actionActive('restart', selectedProject, service)}
+													/>
+												</button>
+											</span>
+										{/if}
+										{#if service.state === 'paused'}
+											<span class="tooltip-anchor" data-tooltip={`Start ${service.serviceName}`}>
+												<button
+													class="main-action-button"
+													type="button"
+													aria-label={`Start ${service.serviceName}`}
+													onclick={() => void handlePauseToggle(selectedProject, service)}
+													disabled={Boolean(servicePendingStatusLabel(selectedProject, service))}
+												>
+													<Icon name="play" size={13} />
+												</button>
+											</span>
+										{/if}
+										<span
+											class="tooltip-anchor"
+											data-tooltip={`${selectedProject.watching ? 'Stop watching' : 'Watch'} ${service.serviceName}`}
+										>
+											<button
+												class="main-action-button"
+												type="button"
+												aria-label={`${selectedProject.watching ? 'Stop watching' : 'Watch'} ${service.serviceName}`}
+												onclick={() => void handleWatchingToggle(selectedProject, service)}
+												disabled={actionPending(selectedProject, service)}
+											>
+												<Icon
+													name={actionActive('watching', selectedProject, service)
+														? 'refresh'
+														: selectedProject.watching
+															? 'eye-off'
+															: 'eye'}
+													size={13}
+													spinning={actionActive('watching', selectedProject, service)}
+												/>
+											</button>
+										</span>
 									</div>
 								</div>
 
 								{#if serviceLogOpen(selectedProject, service)}
-									{#if serviceLogStreamErrors[serviceLogKey(selectedProject.id, service.id)]}
+									{@const canStreamLogs = serviceCanStreamLogs(service, builds, activeActions)}
+									{@const pendingLogMessage = serviceLogPendingMessage(service, builds, activeActions)}
+									{#if canStreamLogs && serviceLogStreamErrors[serviceLogKey(selectedProject.id, service.id)]}
 										<div class="config-output-state output-error" role="status">
 											{serviceLogStreamErrors[serviceLogKey(selectedProject.id, service.id)]}
 										</div>
@@ -3905,7 +4313,7 @@
 									{@const visibleEntries = errorsOnly ? entries.filter((entry) => entry.isError) : entries}
 									<div class="service-log-output">
 										{#if visibleEntries.length}
-											<div class="service-log-list">
+											<div class="service-log-list" use:keepOutputPinned>
 												{#each visibleEntries as entry (entry.id)}
 													<div
 														class:command-log-row={entry.isCommand}
@@ -3928,7 +4336,7 @@
 											</div>
 										{:else}
 											<div class="config-output-state">
-												{errorsOnly ? 'No error log lines.' : 'Waiting for logs…'}
+												{pendingLogMessage || (errorsOnly ? 'No error log lines.' : 'Waiting for logs…')}
 											</div>
 										{/if}
 										<form
@@ -3984,7 +4392,7 @@
 
 				{#if topLoading}
 					<div class="empty-state">Loading processes…</div>
-				{:else if topError}
+				{:else if topError && !(selectedProject && projectHasRunningBuild(selectedProject, builds)) && !(selectedServices.length && selectedServices.every((service) => service.state === 'uncreated'))}
 					<div class="empty-state">Failed to load processes: {topError}</div>
 				{:else if visibleProcessSnapshots.length}
 					<div class="process-list">
@@ -4115,11 +4523,11 @@
 										onclick={() => toggleBuildPanel(build.id)}
 									>
 										<span class="build-copy">
-											<span class="row-title">
+											<span class="row-title single-line-title">
 												<span class="config-chevron">
 													<Icon name="chevron" size={12} rotated={buildPanelOpen(build.id)} />
 												</span>
-												{buildRowTitle(build)}
+												<MiddleEllipsis text={buildRowTitle(build)} />
 												{#if build.status === 'running'}
 													<Icon name="refresh" size={12} spinning={true} />
 												{/if}
@@ -4133,28 +4541,32 @@
 										</span>
 									</button>
 									{#if errorEntries.length > 0}
-										<button
-											class="log-error-filter has-errors"
-											type="button"
-											aria-label={`Filter ${buildRowTitle(build)} output to errors`}
-											aria-pressed={errorsOnly}
-											title={errorsOnly ? 'Show all build lines' : 'Show only errors'}
-											onclick={() => toggleBuildErrors(build.id)}
+										<span
+											class="tooltip-anchor"
+											data-tooltip={errorsOnly ? 'Show all build lines' : 'Show only errors'}
 										>
-											<Icon name="warning" size={14} />
-											<span>{errorEntries.length}</span>
-										</button>
+											<button
+												class="log-error-filter has-errors"
+												type="button"
+												aria-label={`Filter ${buildRowTitle(build)} output to errors`}
+												aria-pressed={errorsOnly}
+												onclick={() => toggleBuildErrors(build.id)}
+											>
+												<Icon name="warning" size={14} />
+												<span>{errorEntries.length}</span>
+											</button>
+										</span>
 									{/if}
 								</div>
 
 								{#if buildPanelOpen(build.id)}
-									<div class="build-output" use:keepBuildOutputPinned>
+									<div class="build-output" use:keepOutputPinned>
 										{#if buildStreamErrors[build.id]}
 											<div class="config-output-state output-error" role="alert">
 												{buildStreamErrors[build.id]}
 												{#if build.streamUrl}<button
 														type="button"
-														onclick={() => subscribeToBuild(build)}>Retry output</button
+														onclick={() => retryBuildOutput(build)}>Retry output</button
 													>{/if}
 											</div>
 										{/if}
@@ -4273,7 +4685,10 @@
 		height: 100vh;
 		height: 100dvh;
 		min-height: 0;
-		grid-template-columns: var(--sidebar-width, 22rem) 0.36rem minmax(0, 1fr);
+		grid-template-columns:
+			clamp(188px, var(--sidebar-width, 22rem), max(188px, calc(100vw - 320px)))
+			0.36rem
+			minmax(0, 1fr);
 		background: var(--app-bg);
 		overflow: hidden;
 	}
@@ -4380,9 +4795,9 @@
 
 	.sidebar-controls {
 		display: grid;
-		grid-template-columns: auto minmax(0, 1fr) auto;
-		gap: 0.5rem;
-		padding: 0.8rem 0.75rem 0.6rem;
+		grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto;
+		gap: 0.42rem;
+		padding: 0.8rem 0.65rem 0.6rem;
 		align-items: center;
 	}
 
@@ -4476,24 +4891,28 @@
 
 	.sort-menu {
 		display: inline-flex;
+		min-width: 0;
 		align-items: center;
-		gap: 0.42rem;
+		gap: 0.36rem;
 		color: var(--app-text-subtle);
 	}
 
 	.sort-menu select {
-		min-width: 7.25rem;
+		min-width: 0;
+		max-width: 100%;
 		height: 1.95rem;
 		border: 1px solid transparent;
 		border-radius: 0.6rem;
 		background: transparent;
-		padding: 0 1.3rem 0 0;
+		padding: 0 0.85rem 0 0;
 		appearance: none;
 		font-size: 0.77rem;
 		font-weight: 600;
 		line-height: 1;
 		color: var(--app-text-muted);
 		outline: none;
+		overflow: hidden;
+		text-overflow: ellipsis;
 	}
 
 	.sort-menu select:hover,
@@ -4571,6 +4990,12 @@
 		font-size: 0.82rem;
 		font-weight: 600;
 		color: var(--app-text);
+	}
+
+	.project-name-text {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
 	}
 
 	.project-status {
@@ -4772,6 +5197,10 @@
 		color: color-mix(in srgb, var(--app-text-muted) 55%, var(--app-surface-raised));
 	}
 
+	.service-link {
+		text-decoration: none;
+	}
+
 	.tooltip-anchor,
 	[data-tooltip]:not([data-tooltip='']) {
 		position: relative;
@@ -4880,12 +5309,6 @@
 		visibility: hidden;
 		transform: translateY(-2px);
 		transition-delay: 0s, 0s, 0s;
-	}
-
-	.status-line[data-tooltip]:hover::after {
-		left: auto;
-		right: 0;
-		max-width: min(28rem, calc(100vw - 2rem));
 	}
 
 	.tooltip-anchor[data-tooltip]::after,
@@ -5054,8 +5477,62 @@
 
 	.panel-heading {
 		display: flex;
+		min-width: 0;
 		flex-direction: column;
 		gap: 0.3rem;
+	}
+
+	.panel-heading h2 {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.panel-project-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.35rem;
+		flex: none;
+	}
+
+	.panel-project-actions .tooltip-anchor[data-tooltip]:hover::after {
+		left: 0;
+		right: auto;
+	}
+
+	.panel-header-controls {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.45rem;
+		flex: none;
+		margin-left: auto;
+	}
+
+	.main-action-button {
+		display: inline-grid;
+		flex: none;
+		height: 1.8rem;
+		width: 1.8rem;
+		place-items: center;
+		padding: 0;
+		border: 1px solid var(--app-border);
+		border-radius: 0.5rem;
+		background: var(--app-control);
+		color: var(--app-text-muted);
+		text-decoration: none;
+		cursor: pointer;
+	}
+
+	.main-action-button:hover:not(:disabled),
+	.main-action-button:focus-visible {
+		border-color: var(--app-border-strong);
+		background: var(--app-control-hover);
+		color: var(--app-text);
+	}
+
+	.main-action-button:disabled {
+		cursor: default;
+		opacity: 0.45;
 	}
 
 	.main-back-button {
@@ -5086,136 +5563,8 @@
 		transform: rotate(180deg);
 	}
 
-	.resource-strip {
-		display: flex;
-		min-width: 0;
-		flex: 1 1 auto;
-		align-items: center;
-		justify-content: flex-end;
-		flex-wrap: wrap;
-		gap: 0.55rem;
-		overflow: visible;
-	}
-
-	.resource-group {
-		display: inline-flex;
-		min-width: 0;
-		align-items: center;
-		flex-wrap: wrap;
-		gap: 0.28rem;
-	}
-
-	.resource-group-label {
-		margin-inline-start: 0.5rem;
-		color: color-mix(in srgb, var(--app-text-subtle) 90%, var(--app-bg));
-		font-size: 0.64rem;
-		font-weight: 700;
-		text-transform: uppercase;
-	}
-
-	.resource-chip {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		gap: 0.22rem;
-		border-radius: 999px;
-		background: var(--app-control);
-		padding: 0.2rem 0.42rem;
-		color: var(--app-text-muted);
-		font-size: 0.68rem;
-		font-weight: 700;
-		white-space: nowrap;
-	}
-
-	.disk-link { border: 1px solid transparent; cursor: pointer; }
-	.disk-link:hover { border-color: var(--app-border-strong); background: var(--app-control-hover); }
-	.disk-link:focus-visible { outline: 2px solid #1d9bf0 !important; outline-offset: 3px; }
 	.mobile-monitor { display: none; }
 	.mobile-shell-link { display: none; }
-
-	.resource-chip strong {
-		color: var(--app-text);
-		font-size: 0.7rem;
-	}
-
-	.resource-failure {
-		border: 1px solid #dc625f;
-		cursor: pointer;
-		white-space: normal;
-		text-align: left;
-	}
-
-	.resource-chip[data-pressure='warning']::before,
-	.resource-chip[data-pressure='critical']::before {
-		content: '';
-		width: 0.36rem;
-		height: 0.36rem;
-		flex: none;
-		border-radius: 999px;
-	}
-
-	.resource-chip[data-pressure='warning']::before {
-		background: #d9a441;
-		box-shadow: 0 0 0 0.12rem rgba(217, 164, 65, 0.14);
-	}
-
-	.resource-chip[data-pressure='critical']::before {
-		background: #dc625f;
-		box-shadow: 0 0 0 0.12rem rgba(220, 98, 95, 0.16);
-	}
-
-	.resource-chip[data-pressure='warning'] strong {
-		color: #f0c36a;
-	}
-
-	.resource-chip[data-pressure='critical'] strong {
-		color: #f28a86;
-	}
-
-	.resource-chip[data-descriptor='true'][data-pressure='warning']::before {
-		background: #f59e0b;
-		box-shadow: 0 0 0 0.12rem rgba(245, 158, 11, 0.14);
-	}
-
-	.status-line {
-		display: inline-flex;
-		align-items: center;
-		gap: 0.5rem;
-		padding: 0;
-		border: 0;
-		background: transparent;
-		font-size: 0.8rem;
-		color: var(--app-text-muted);
-		cursor: pointer;
-		text-align: left;
-	}
-
-	.status-dot {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		height: 0.7rem;
-		width: 0.7rem;
-		border-radius: 999px;
-		background: currentColor;
-		color: #d1a15f;
-		box-shadow: 0 0 0 0.16rem rgba(209, 161, 95, 0.15);
-	}
-
-	.status-dot.connected {
-		color: #69d08b;
-		box-shadow: 0 0 0 0.16rem rgba(105, 208, 139, 0.15);
-	}
-
-	.status-dot.error-state {
-		color: #d08266;
-		box-shadow: 0 0 0 0.16rem rgba(208, 130, 102, 0.15);
-	}
-
-	.status-dot.paused-status {
-		background: transparent;
-		box-shadow: none;
-	}
 
 	.content-grid {
 		display: grid;
@@ -5304,6 +5653,9 @@
 		min-height: 0;
 		flex-direction: column;
 		gap: 0.15rem;
+	}
+
+	.log-list {
 		overflow: auto;
 	}
 
@@ -5400,6 +5752,7 @@
 	.config-copy,
 	.build-copy {
 		display: flex;
+		flex: 1 1 auto;
 		min-width: 0;
 		flex-direction: column;
 		gap: 0.18rem;
@@ -5408,6 +5761,16 @@
 	.config-copy .row-title,
 	.build-copy .row-title {
 		align-items: center;
+	}
+
+	.single-line-title {
+		white-space: nowrap;
+		overflow: hidden;
+	}
+
+	.build-button .row-tail {
+		flex: none;
+		white-space: nowrap;
 	}
 
 	.config-output,
@@ -5419,8 +5782,10 @@
 
 	.build-output {
 		max-height: 33vh;
+		padding-bottom: 0.75rem;
 		overflow-x: hidden;
 		overflow-y: auto;
+		overflow-anchor: none;
 	}
 
 	.service-log-button {
@@ -5437,31 +5802,7 @@
 		display: flex;
 		flex: none;
 		align-items: center;
-		gap: 0.45rem;
-	}
-
-	.service-overview-link {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		gap: 0.32rem;
-		height: 2rem;
-		min-width: 4.25rem;
-		border: 1px solid var(--app-border);
-		border-radius: 0.55rem;
-		background: var(--app-control);
-		color: var(--app-text-muted);
-		font-size: 0.72rem;
-		font-weight: 700;
-		text-decoration: none;
-	}
-
-	.service-overview-link:hover,
-	.service-overview-link:focus-visible {
-		border-color: var(--app-border-strong);
-		background: var(--app-control-hover);
-		color: var(--app-text);
-		outline: none;
+		gap: 0.35rem;
 	}
 
 	.service-log-output {
@@ -5479,8 +5820,10 @@
 		flex: 1 1 auto;
 		flex-direction: column;
 		gap: 0.15rem;
+		padding-bottom: 0.75rem;
 		overflow-x: hidden;
 		overflow-y: auto;
+		overflow-anchor: none;
 	}
 
 	.service-log-row {
@@ -5901,10 +6244,9 @@
 		.panel-header { flex-wrap: wrap; gap: 0.5rem; }
 		.panel-heading { flex: 1; flex-direction: row; align-items: center; min-width: 0; gap: 0.5rem; }
 		.panel-heading h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-		.resource-strip { display: none; }
+		.panel-project-actions { order: 2; flex-basis: 100%; }
 		.content-grid { grid-template-columns: minmax(0, 1fr); }
 		.card { min-width: 0; }
-		.config-copy .row-title { overflow-wrap: anywhere; }
 		.service-log-header { flex-wrap: wrap; padding: 0 0.55rem 0.55rem; }
 		.service-log-button { flex-basis: 100%; }
 		.service-overview-actions { margin-left: auto; }

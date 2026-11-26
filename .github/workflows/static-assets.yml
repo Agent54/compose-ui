@@ -112,3 +112,18 @@ jobs:
               --title "int build ${GITHUB_RUN_NUMBER}" \
               --notes "Static assets from int commit ${GITHUB_SHA}."
           fi
+
+      - name: Trigger Xe Launcher component updates
+        if: >-
+          github.repository == 'Agent54/compose-ui' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/int') ||
+           (github.event_name == 'release' && github.event.release.prerelease &&
+            startsWith(github.event.release.tag_name, 'int-')))
+        env:
+          GH_TOKEN: ${{ secrets.XE_LAUNCHER_TOKEN }}
+        run: |
+          gh api \
+            --method POST \
+            repos/Agent54/xe-computer-launcher/actions/workflows/component-updates.yml/dispatches \
+            --raw-field ref=int \
+            --raw-field 'inputs[component]=all'

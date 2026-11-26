@@ -28,6 +28,22 @@ function activeActionStatus(target: ServiceActionTarget, activeActions: readonly
 	return action ? (actionStatuses[action.kind as keyof typeof actionStatuses] ?? '') : '';
 }
 
+function targetHasRunningBuild(target: PendingTarget, builds: readonly ComposeBuild[]) {
+	return builds.some((build) => {
+		if (
+			build.status !== 'running' ||
+			(build.projectId !== target.projectId && build.projectName !== target.projectName)
+		)
+			return false;
+		const names = build.serviceNames?.length
+			? build.serviceNames
+			: build.serviceName
+				? [build.serviceName]
+				: [];
+		return !target.serviceName || !names.length || names.includes(target.serviceName);
+	});
+}
+
 // A project has the same scope as all of its children. Only the target changes;
 // requests and builds are resolved identically at both levels.
 function pendingStatus(
@@ -39,22 +55,7 @@ function pendingStatus(
 	const action = activeActionStatus(target, activeActions);
 	if (action) return action;
 	if (restarting) return 'restarting';
-	if (
-		builds.some((build) => {
-			if (
-				build.status !== 'running' ||
-				(build.projectId !== target.projectId && build.projectName !== target.projectName)
-			)
-				return false;
-			const names = build.serviceNames?.length
-				? build.serviceNames
-				: build.serviceName
-					? [build.serviceName]
-					: [];
-			return !target.serviceName || !names.length || names.includes(target.serviceName);
-		})
-	)
-		return 'building';
+	if (targetHasRunningBuild(target, builds)) return 'building';
 	return '';
 }
 
@@ -174,6 +175,61 @@ export function hasFailedServicesOutsideTransition(
 			service.state === 'exited' &&
 			!isExpectedServiceStop(service)
 	);
+}
+
+export function serviceHasRunningBuild(
+	service: PendingService,
+	builds: readonly ComposeBuild[]
+) {
+	return targetHasRunningBuild(
+		{
+			projectId: service.projectId,
+			projectName: service.projectName,
+			serviceId: service.id,
+			serviceName: service.serviceName
+		},
+		builds
+	);
+}
+
+export function projectHasRunningBuild(
+	project: Pick<ComposeProject, 'id' | 'name'>,
+	builds: readonly ComposeBuild[]
+) {
+	return targetHasRunningBuild({ projectId: project.id, projectName: project.name }, builds);
+}
+
+export function serviceCanStreamLogs(
+	service: PendingService,
+	builds: readonly ComposeBuild[],
+	activeActions: readonly ServiceAction[] = []
+) {
+	if (service.state === 'uncreated') {
+		return false;
+	}
+	if (serviceHasRunningBuild(service, builds)) {
+		return false;
+	}
+	const status = servicePendingStatus(service, builds, activeActions);
+	return status !== 'building' && status !== 'removing';
+}
+
+export function serviceLogPendingMessage(
+	service: PendingService,
+	builds: readonly ComposeBuild[],
+	activeActions: readonly ServiceAction[] = []
+) {
+	if (serviceHasRunningBuild(service, builds)) {
+		return 'Build in progress…';
+	}
+	const status = servicePendingStatus(service, builds, activeActions);
+	if (status === 'building') {
+		return 'Build in progress…';
+	}
+	if (service.state === 'uncreated') {
+		return status === 'starting' ? 'Starting container…' : 'Container has not been created yet.';
+	}
+	return '';
 }
 
 export function areProjectServicesStoppedWithoutError(

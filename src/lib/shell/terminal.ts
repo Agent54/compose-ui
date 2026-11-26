@@ -42,6 +42,7 @@ export async function createShellTerminal(
 		dimensions: (cols: number, rows: number) => void;
 		find: () => void;
 		sessions: (state: ShellSessionState) => void;
+		lastSessionClosed?: () => void;
 	}
 ): Promise<ShellTerminal> {
 	// Browser-only imports keep terminal code out of prerendering and the dashboard bundle.
@@ -322,6 +323,7 @@ export async function createShellTerminal(
 			if (disposed) return;
 			try {
 				await backend.delete(id);
+				sessions = sessions.filter((session) => session.id !== id);
 				if (activeId === id) {
 					++generation;
 					transport?.dispose();
@@ -333,7 +335,20 @@ export async function createShellTerminal(
 						message: 'Session closed and deleted. Select another session or New session.'
 					});
 				}
-				await refreshSessions();
+				publish();
+				try {
+					const next = await backend.list(lifetime.signal);
+					if (!disposed) {
+						sessions = next;
+						sessionError = '';
+						publish();
+					}
+				} catch {
+					// Keep the optimistic post-delete list when the follow-up listing fails.
+				}
+				if (!disposed && sessions.length === 0) {
+					callbacks.lastSessionClosed?.();
+				}
 			} catch (error) {
 				sessionError = error instanceof Error ? error.message : 'Could not close the session.';
 				publish();

@@ -141,6 +141,10 @@ export function resolveBuildStreamUrl(
 	return joinUrl(ui.serverUrl, ui.apiVersion, trimmed);
 }
 
+export function allBuildsStreamUrl(ui: Pick<UiState, 'serverUrl' | 'apiVersion'>) {
+	return joinUrl(ui.serverUrl, ui.apiVersion, '/builds/stream');
+}
+
 export function composeLogsStreamUrl(
 	ui: Pick<UiState, 'serverUrl' | 'apiVersion'>,
 	project: string,
@@ -753,6 +757,7 @@ export async function startProject(
 	options?: {
 		forceRecreate?: boolean;
 		removeOrphans?: boolean;
+		async?: boolean;
 	}
 ) {
 	const response = await fetch(joinUrl(ui.serverUrl, ui.apiVersion, '/up'), {
@@ -766,6 +771,7 @@ export async function startProject(
 			watch: watching,
 			removeOrphans: options?.removeOrphans ?? true,
 			...(options?.forceRecreate ? { forceRecreate: true } : {}),
+			...(options?.async ? { async: true } : {}),
 			...(services?.length ? { services } : {})
 		})
 	});
@@ -777,6 +783,7 @@ export async function startProject(
 	const payload = ((await response.json()) as UpResponse | null) ?? {};
 
 	return {
+		accepted: response.status === 202,
 		buildId: payload.buildId?.trim() || undefined,
 		buildUrl: payload.buildUrl?.trim() || undefined,
 		watching: payload.watching,

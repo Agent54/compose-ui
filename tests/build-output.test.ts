@@ -4,9 +4,12 @@ import { mergeBuilds, latestBuildFailure } from '../src/lib/central/build-state.
 import {
 	buildCompletion,
 	parseOutputMessage,
-	readBuildOutput
+	readBuildOutput,
+	readMultiplexedBuildStream,
+	StreamHttpError
 } from '../src/lib/central/output-stream.ts';
-import type { ComposeBuild } from '../src/lib/central/types.ts';
+import { allBuildsStreamUrl, startProject } from '../src/lib/central/api.ts';
+import type { ComposeBuild, UiState } from '../src/lib/central/types.ts';
 
 const project = { id: 'project-id', name: 'app' };
 const build: ComposeBuild = {
@@ -221,4 +224,70 @@ test('reader failures keep already delivered diagnostics', async () => {
 		);
 		assert.deepEqual(seen, ['last diagnostic']);
 	});
+});
+
+test('multiplexed build stream demultiplexes interleaved builds and reports 404 status', async () => {
+	const output =
+		'data: {"buildId":"1","project":"alpha","message":"alpha step 1"}\n\n' +
+		'data: {"buildId":"2","project":"beta","message":"beta step 1"}\n\n' +
+		'data: {"buildId":"1","project":"alpha","stream":"status","source":"Compose","message":"Build completed"}\n\n';
+	const controller = new AbortController();
+	await withResponse(streamResponse(output, 7), async () => {
+		const seen: Array<{ buildId?: string; message: string }> = [];
+		await assert.rejects(
+			readMultiplexedBuildStream('http://test/builds/stream', controller.signal, (message) => {
+				seen.push({ buildId: message.buildId, message: message.message });
+			}),
+			/disconnected/
+		);
+		assert.deepEqual(seen, [
+			{ buildId: '1', message: 'alpha step 1' },
+			{ buildId: '2', message: 'beta step 1' },
+			{ buildId: '1', message: 'Build completed' }
+		]);
+	});
+
+	await withResponse(new Response('not found', { status: 404 }), async () => {
+		await assert.rejects(
+			readMultiplexedBuildStream('http://test/builds/stream', new AbortController().signal, () => {}),
+			(error: unknown) => error instanceof StreamHttpError && error.status === 404
+		);
+	});
+});
+
+test('startProject sends async option and detects 202 Accepted vs 200 OK', async () => {
+	const ui = {
+		id: 'app',
+		serverUrl: 'https://compose-ui.localhost',
+		apiVersion: '1.24'
+	} as UiState;
+	assert.equal(allBuildsStreamUrl(ui), 'https://compose-ui.localhost/v1.24/builds/stream');
+
+	const original = globalThis.fetch;
+	let sentBody: Record<string, unknown> | undefined;
+	try {
+		globalThis.fetch = async (_input, init) => {
+			sentBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+			return Response.json(
+				{ ok: true, buildId: '42', buildUrl: '/builds/42/stream' },
+				{ status: 202 }
+			);
+		};
+		const asyncResult = await startProject(ui, '/srv/app/compose.yaml', false, ['web'], true, {
+			async: true
+		});
+		assert.equal(sentBody?.async, true);
+		assert.equal(asyncResult.accepted, true);
+		assert.equal(asyncResult.buildId, '42');
+
+		globalThis.fetch = async () =>
+			Response.json({ ok: true, buildId: '43', buildUrl: '/builds/43/stream' }, { status: 200 });
+		const syncResult = await startProject(ui, '/srv/app/compose.yaml', false, ['web'], true, {
+			async: true
+		});
+		assert.equal(syncResult.accepted, false);
+		assert.equal(syncResult.buildId, '43');
+	} finally {
+		globalThis.fetch = original;
+	}
 });

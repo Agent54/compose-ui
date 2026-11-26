@@ -79,6 +79,9 @@
 				},
 				sessions: (next) => {
 					if (!disposed) sessionState = next;
+				},
+				lastSessionClosed: () => {
+					window.close();
 				}
 			})
 				.then((created) => {

@@ -358,6 +358,13 @@
 		padding: 0.08rem 0 0.28rem 0.68rem;
 	}
 
+	@container (max-width: 230px) {
+		.service-list {
+			margin-left: 1.25rem;
+			padding: 0.08rem 0 0.28rem 0.42rem;
+		}
+	}
+
 	.service-row {
 		position: relative;
 		display: flex;

@@ -18,9 +18,13 @@
 	} = $props();
 
 	function openShell(event: MouseEvent) {
-		if (!event.metaKey || !config || disabled) return;
-		event.preventDefault();
-		window.open(shellHref(base, config, target, true), '_blank', 'noopener,noreferrer');
+		if (!config || disabled || event.button !== 0 || event.ctrlKey || event.shiftKey || event.altKey) {
+			return;
+		}
+		const opened = window.open(shellHref(base, config, target, event.metaKey), '_blank');
+		if (opened) {
+			event.preventDefault();
+		}
 	}
 </script>
 
@@ -29,7 +33,7 @@
 	class:compact
 	href={config && !disabled ? shellHref(base, config, target) : undefined}
 	target="_blank"
-	rel="external noopener noreferrer"
+	rel="external"
 	onclick={openShell}
 	aria-label={`${label} in a new tab`}
 	title={`${label} in a new tab · ⌘-click for a new session`}
